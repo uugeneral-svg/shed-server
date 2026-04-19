@@ -143,15 +143,42 @@ function isMagical(state, idx) {
   return true;
 }
 
+// Ascension: exactly 3 cards with 3 consecutive natural values,
+// one Ace allowed as wildcard (fills any value). No Jokers.
+function isAscension(cards) {
+  if (!cards || cards.length !== 3) return false;
+  if (cards.some(c => c.rank === 'JOKER')) return false;
+  const aceCount = cards.filter(c => c.rank === 'A').length;
+  if (aceCount > 1) return false;
+  const others = cards.filter(c => c.rank !== 'A');
+  const vals = others.map(c => RANK_ORDER[c.rank]);
+  for (let i = 0; i < vals.length; i++) {
+    for (let j = i + 1; j < vals.length; j++) {
+      if (vals[i] === vals[j]) return false;
+    }
+  }
+  vals.sort((a, b) => a - b);
+  if (aceCount === 0) {
+    return vals.length === 3 && vals[1] === vals[0] + 1 && vals[2] === vals[1] + 1;
+  }
+  // With one Ace (wildcard), the two non-aces must be within 2 of each other
+  if (vals.length !== 2) return false;
+  const diff = vals[1] - vals[0];
+  return diff === 1 || diff === 2;
+}
+
 function canPlay(state, cards) {
   if (!cards || cards.length === 0) return { ok: false, reason: 'No cards.' };
   const rank = cards[0].rank;
+  const isAsc = isAscension(cards);
   if (!cards.every(c => c.rank === rank)) {
     const ranks = cards.map(c => c.rank).sort();
     if (cards.length === 2 && ranks.join(',') === '10,JOKER') {
       // Inferno
+    } else if (isAsc) {
+      // Ascension — mixed ranks allowed
     } else {
-      return { ok: false, reason: 'All cards must share a rank (except a Ten+Joker Inferno).' };
+      return { ok: false, reason: 'All cards must share a rank (except a Ten+Joker Inferno or an Ascension).' };
     }
   }
   if (cards.length > 4 && !(rank === 'JOKER')) {
@@ -165,9 +192,11 @@ function canPlay(state, cards) {
   const tMagical = isMagical(state, top.index);
 
   if (tcard.rank === 'Q' && tMagical) {
+    if (isAsc) return { ok: true };
     if (cards[0].rank === 'Q' || cards[0].rank === 'K' || cards[0].rank === 'JOKER') return { ok: true };
-    return { ok: false, reason: 'A magical Queen accepts only Queen, King, or Joker.' };
+    return { ok: false, reason: 'A magical Queen accepts only Queen, King, Joker, or an Ascension.' };
   }
+  if (isAsc) return { ok: true };
 
   const playedRank = cards[0].rank;
 
@@ -249,6 +278,11 @@ function applyPlay(state, playerIdx, cardIds) {
   const firstCard = cards[0];
   const rank = firstCard.rank;
 
+  // Snapshot discard BEFORE the newly-played cards so chain-triggered rules
+  // only fire when a play actually *crosses* the threshold (prevents every
+  // subsequent matching card from re-triggering the same rule).
+  const prevDiscard = state.discard.slice();
+
   for (const c of cards) state.discard.push(c);
   state.lastPlayed = cards.map(c => c.id);
 
@@ -307,16 +341,19 @@ function applyPlay(state, playerIdx, cardIds) {
     }
   }
 
+  // Chain-triggered rules: only fire when a play *crosses* the threshold.
   if (!burned) {
-    const threeSix = detectChain(state, '6', 3);
-    if (threeSix && cards.some(c => c.rank === '6')) {
+    const before = chainCountIn(prevDiscard, '6');
+    const after = chainCountIn(state.discard, '6');
+    if (before < 3 && after >= 3 && cards.some(c => c.rank === '6')) {
       events.push({ type: 'rule', text: `${p.name} invokes Hail Satan! — inspect the Burn Pile.` });
       state.pendingHailSatan = { playerId: p.id };
     }
   }
   if (!burned) {
-    const threeNine = detectChain(state, '9', 3);
-    if (threeNine && cards.some(c => c.rank === '9')) {
+    const before = chainCountIn(prevDiscard, '9');
+    const after = chainCountIn(state.discard, '9');
+    if (before < 3 && after >= 3 && cards.some(c => c.rank === '9')) {
       const top = state.discard.pop();
       state.burn.push(top);
       p.weeWooTokens += 1;
@@ -324,8 +361,9 @@ function applyPlay(state, playerIdx, cardIds) {
     }
   }
   if (!burned) {
-    const threeFour = detectChain(state, '4', 3);
-    if (threeFour && cards.some(c => c.rank === '4')) {
+    const before = chainCountIn(prevDiscard, '4');
+    const after = chainCountIn(state.discard, '4');
+    if (before < 3 && after >= 3 && cards.some(c => c.rank === '4')) {
       const top = state.discard.pop();
       state.burn.push(top);
       p.handCap += 1;
@@ -333,15 +371,17 @@ function applyPlay(state, playerIdx, cardIds) {
     }
   }
   if (!burned && !nullified) {
-    const light5 = detectAllegianceChain(state, 'light', 5);
-    if (light5 && sameAllegiance(cards, 'light')) {
+    const before = allegianceChainCountIn(prevDiscard, 'light');
+    const after = allegianceChainCountIn(state.discard, 'light');
+    if (before < 5 && after >= 5 && sameAllegiance(cards, 'light')) {
       events.push({ type: 'rule', text: `${p.name} whispers "I Expect You To Die".` });
       state.pendingIExpect = { playerId: p.id };
     }
   }
   if (!burned && !nullified) {
-    const dark5 = detectAllegianceChain(state, 'dark', 5);
-    if (dark5 && sameAllegiance(cards, 'dark')) {
+    const before = allegianceChainCountIn(prevDiscard, 'dark');
+    const after = allegianceChainCountIn(state.discard, 'dark');
+    if (before < 5 && after >= 5 && sameAllegiance(cards, 'dark')) {
       state.deathcicles = (state.deathcicles || 0) + 3;
       events.push({ type: 'rule', text: `Black Death spreads — 3 Deathcicles upon the pile.` });
     }
@@ -357,24 +397,24 @@ function applyPlay(state, playerIdx, cardIds) {
       state.extraMoves += 1;
       events.push({ type: 'event', text: `${p.name} gains an additional move.` });
     } else if (rank === '8') {
-      const n = cards.length;
-      for (let i = 0; i < n; i++) {
-        let next = null;
-        if (state.draw.length > 0) next = state.draw.pop();
-        else if (state.burn.length > 0) {
-          shuffle(state.burn);
-          next = state.burn.pop();
-        }
-        if (!next) break;
+      // Regardless of how many 8s were played in this move, auto-draw ONE card.
+      let next = null;
+      if (state.draw.length > 0) next = state.draw.pop();
+      else if (state.burn.length > 0) {
+        shuffle(state.burn);
+        next = state.burn.pop();
+      }
+      if (next) {
         state.discard.push(next);
         events.push({ type: 'event', text: `The Eight draws a ${fmtCard(next)}.` });
         if (next.rank === '10' || next.rank === 'JOKER') {
           doBurn(next.rank === 'JOKER' ? 'Joker drawn by Eight' : 'Ten drawn by Eight');
           state.extraMoves += 1;
-          break;
+        } else if (next.rank === '2') {
+          state.nineChoice = null;
+        } else if (next.rank === '9') {
+          state.pendingNineChoice = { playerId: p.id };
         }
-        if (next.rank === '2') state.nineChoice = null;
-        if (next.rank === '9') state.pendingNineChoice = { playerId: p.id };
       }
     } else if (rank === '9') {
       state.pendingNineChoice = { playerId: p.id };
@@ -400,15 +440,32 @@ function isPlayingUponMagicalQueen(state, cardsJustPlayed) {
 }
 
 function detectChain(state, rank, n) {
+  return chainCountIn(state.discard, rank) >= n;
+}
+
+// Counts same-rank chain at top of the given discard array (7s pass through).
+function chainCountIn(discard, rank) {
   let count = 0;
-  for (let i = state.discard.length - 1; i >= 0; i--) {
-    const c = state.discard[i];
+  for (let i = discard.length - 1; i >= 0; i--) {
+    const c = discard[i];
     if (c.rank === rank) count++;
     else if (c.rank === '7' && rank !== '7') continue;
     else break;
-    if (count >= n) return true;
   }
-  return count >= n;
+  return count;
+}
+
+// Counts same-allegiance run at top of the given discard array.
+function allegianceChainCountIn(discard, alleg) {
+  let count = 0;
+  for (let i = discard.length - 1; i >= 0; i--) {
+    const c = discard[i];
+    if (c.rank === 'JOKER') break;
+    const a = SUIT_INFO[c.suit].allegiance;
+    if (a === alleg) count++;
+    else break;
+  }
+  return count;
 }
 
 function detectFourWritBurn(state) {
@@ -526,8 +583,9 @@ function playerView(state, playerId) {
     messages: state.messages.slice(-60),
     finishedOrder: state.finishedOrder,
     settings: state.settings,
-    lastPlayed: state.lastPlayed,
-    burn: playerId && state.pendingHailSatan && state.pendingHailSatan.playerId === playerId ? state.burn : undefined
+    lastPlayed: state.lastPlayed
+    // Note: the burn pile is NEVER sent to clients — Hail Satan uses a
+    // blind random draw server-side, keeping the pile invisible to all.
   };
 }
 
